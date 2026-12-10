@@ -1229,7 +1229,9 @@ def create_app():
         waiting_players = [p for p in all_players if p.id not in attendance_map]
         waiting_players.sort(key=lambda p: (p.id not in recent_ids, p.name.lower()))
 
-        # Map player_id → most recent past session/group attended (for reference only)
+        # Map player_id → most recent past session/group attended (shown in
+        # the list; if that session also runs today, the modal pre-selects it)
+        template_today = {sd.session_id: sd.id for sd in session_dates}
         last_attendance_map = {}
         past = (db.session.query(Attendance, SessionDate)
                 .join(SessionDate, Attendance.session_date_id == SessionDate.id)
@@ -1239,8 +1241,10 @@ def create_app():
         for a, sd_row in past:
             if a.player_id not in last_attendance_map:
                 last_attendance_map[a.player_id] = {
-                    'session_name': sd_row.template.name,
-                    'group_name':   a.group.name if a.group else None,
+                    'session_name':  sd_row.template.name,
+                    'group_name':    a.group.name if a.group else None,
+                    'today_sd_id':   template_today.get(sd_row.session_id),
+                    'last_group_id': a.group_id,
                 }
 
         # Sessions data for JS modal (no group options when groups are disabled)

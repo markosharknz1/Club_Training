@@ -933,6 +933,24 @@ own machine and demo to other club members (e.g. "Carol").
     a test caught it). Suites: test_checkin_v117.py (16) + test_voucher_audit.py updated
     (quick-create checks → 405/absence). Sample PDF sent to the user.
 
+52. **v1.18.0 — last session + group pre-selected at check-in.** Day modal now pre-selects
+    the session the player attended LAST TIME (newest past attendance) when that same
+    template runs today, and that visit's group with it. Server: day_checkin's
+    last_attendance_map gains `today_sd_id` (template_today = {sd.session_id: sd.id} lookup)
+    and `last_group_id`; waiting rows carry data-last-sd-id / data-last-group-id; the
+    dblclick handler passes both as params 11/12 of openCheckin. Pre-select ladder in
+    openCheckin: currentSdId (editing — saved values ALWAYS win) → lastSdId if it's one of
+    today's SESSIONS → single-session auto-select. Group prefill only when
+    `!isCheckedIn && selectedSdId === lastSdId` (a group belongs to its session); a since-
+    deactivated group just falls back to "— no group —" because populateGroups only selects
+    an existing option. Both attrs are carried through addPlayerRow/moveToCheckedIn/
+    moveToWaiting so remove + re-check-in keeps the prefill. Payment deliberately still
+    defaults to Card (user: "defaulting to card is probably fine") — it does NOT remember
+    the last visit. Suite: test_last_session_prefill.py (9 checks: right session+group land
+    on the row, newest visit wins over older, no-history and template-not-on-today stay
+    blank, editing untouched). Live in-browser dblclick check was SKIPPED (user remote,
+    browser-pane approval unavailable; released on headless suites + user go-ahead).
+
 ## Known open items (not yet built — need user input before building)
 
 - **"Enter date" for voucher usage** — the user flagged wanting some way to manually
