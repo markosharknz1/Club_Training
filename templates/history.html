@@ -61,8 +61,24 @@
       </div>
       <div class="col">
         <label class="form-label small fw-semibold mb-1">Send to</label>
-        <input type="text" name="recipients" class="form-control form-control-sm"
+        <input type="text" name="recipients" id="report-recipients" class="form-control form-control-sm"
                value="{{ report_recipients }}" placeholder="treasurer@club.org, president@club.org">
+        {% if treasurer_emails or report_recipients %}
+        <div class="mt-1 d-flex gap-1">
+          {% if treasurer_emails %}
+          <button type="button" class="btn btn-outline-secondary btn-sm py-0"
+                  style="font-size:.72rem"
+                  onclick='document.getElementById("report-recipients").value = {{ treasurer_emails|tojson }}'>
+            To the treasurer</button>
+          {% endif %}
+          {% if report_recipients %}
+          <button type="button" class="btn btn-outline-secondary btn-sm py-0"
+                  style="font-size:.72rem"
+                  onclick='document.getElementById("report-recipients").value = {{ report_recipients|tojson }}'>
+            To the list</button>
+          {% endif %}
+        </div>
+        {% endif %}
       </div>
       {% if report_providers | length > 1 %}
       <div class="col-auto">

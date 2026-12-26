@@ -8,7 +8,7 @@ import glob, json, os, re, shutil, smtplib, socket, sys, threading, time, webbro
 import requests
 from email.mime.text import MIMEText
 from collections import defaultdict, OrderedDict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as time_t, timedelta, timezone
 
 from flask import (Flask, abort, jsonify, flash, redirect, render_template,
                    request, session, url_for)
@@ -21,8 +21,8 @@ from models import (db, Setting, SessionTemplate, Group, Coach, Player,
                     DEFAULT_VOUCHER_AMOUNT, DEFAULT_VOUCHER_SESSIONS)
 
 
-APP_VERSION = '1.18.0'
-APP_RELEASED = '10 December 2026'   # bump alongside APP_VERSION at release time
+APP_VERSION = '1.18.1'
+APP_RELEASED = '26 December 2026'   # bump alongside APP_VERSION at release time
 
 # ─── Branding ───────────────────────────────────────────────────────
 # Bundled club icons (static/icons/sports/<key>.svg — see LICENSE.md there).
@@ -1581,6 +1581,7 @@ def create_app():
                                session_filter=session_filter, months=months,
                                email_ready=_email_configured(),
                                report_recipients=Setting.get('report_recipients', ''),
+                               treasurer_emails=Setting.get('treasurer_emails', ''),
                                report_providers=_configured_providers(),
                                report_default_provider=_default_provider(),
                                PAYMENT_COLORS=PAYMENT_COLORS)
@@ -1589,52 +1590,62 @@ def create_app():
     def history_email_report():
         """Email a day or month summary report — payments, coaches, new
         players, injuries — to the addresses given (e.g. the committee)."""
+        # The form lives on History and on Reports — go back to the right one.
+        nxt = request.form.get('next', '')
+        dest = nxt if nxt.startswith('/') and not nxt.startswith('//') \
+            else url_for('history')
         if not _email_configured():
             flash('Set up an email provider first (Setup → Club Settings → Email).', 'warning')
-            return redirect(url_for('history'))
+            return redirect(dest)
 
-        recipients = [a for a in re.split(r'[,;\s]+', request.form.get('recipients', ''))
-                      if a]
-        bad = [a for a in recipients if '@' not in a or '.' not in a.rsplit('@', 1)[-1]]
-        if not recipients or bad:
-            flash(('These don\'t look like email addresses: ' + ', '.join(bad))
-                  if bad else 'Enter at least one email address.', 'danger')
-            return redirect(url_for('history'))
+        recipients, err = _resolve_report_recipients()
+        if err:
+            flash(err, 'danger')
+            return redirect(dest)
 
         club = Setting.get('club_name', 'Club Training')
+        day = None
         try:
             if request.form.get('scope') == 'month':
                 year, month = map(int, request.form.get('report_month', '').split('-'))
                 data = _report_month_data(year, month)
             else:
-                data = _report_day_data(date.fromisoformat(request.form.get('report_date', '')))
+                day = date.fromisoformat(request.form.get('report_date', ''))
+                data = _report_day_data(day)
         except (ValueError, TypeError):
             flash('Pick a valid date or month for the report.', 'danger')
-            return redirect(url_for('history'))
+            return redirect(dest)
         if not data:
             flash('No sessions found for that period — nothing to report.', 'warning')
-            return redirect(url_for('history'))
+            return redirect(dest)
 
         provider = request.form.get('provider', '')
         if provider not in {k for k, _ in _configured_providers()}:
             provider = _default_provider()
-        Setting.set('report_recipients', ', '.join(recipients))
+        if request.form.get('send_to', 'other') == 'other':
+            Setting.set('report_recipients', ', '.join(recipients))
 
         subject = f'{club} — {"Day" if data["scope"] == "day" else "Month"} report, {data["title"]}'
         html = render_template('report_email.html', club=club, **data)
         text = _report_text(data, club)
+        # The day report rides along as a PDF too, like the Game Scheduler app
+        attachments = ([(f'day_report_{day.isoformat()}.pdf',
+                         _day_report_pdf(data), 'application/pdf')]
+                       if day else None)
         try:
             sent, failures = _send_bulk_email(subject, text, recipients,
-                                              html=html, provider=provider)
+                                              html=html, provider=provider,
+                                              attachments=attachments)
         except (smtplib.SMTPException, OSError) as e:
             flash(f'Report could not be sent: {e}', 'danger')
-            return redirect(url_for('history'))
+            return redirect(dest)
         if failures:
             flash(f'Sent {sent} of {len(recipients)} — failed: {failures[0]}', 'warning')
         else:
             flash(f'Report for {data["title"]} sent to {len(recipients)} '
-                  f'address{"es" if len(recipients) != 1 else ""} via {provider}.', 'success')
-        return redirect(url_for('history'))
+                  f'address{"es" if len(recipients) != 1 else ""} via {provider}'
+                  + (' with the PDF attached' if day else '') + '.', 'success')
+        return redirect(dest)
 
     # ── Sports Vouchers ──────────────────────────────────────────────
 
@@ -2495,6 +2506,9 @@ def create_app():
 
         return render_template('reports.html',
             months=months, session_filter=session_filter, all_sessions=all_sessions,
+            email_ready=_email_configured(),
+            treasurer_emails=Setting.get('treasurer_emails', ''),
+            report_recipients=Setting.get('report_recipients', ''),
             monthly_labels=json.dumps([m['label'] for m in data['monthly_summary']]),
             monthly_totals=json.dumps([m['total'] for m in data['monthly_summary']]),
             monthly_summary=data['monthly_summary'],
@@ -2524,12 +2538,6 @@ def create_app():
         for printing or filing."""
         import io
         from flask import send_file
-        from reportlab.lib.pagesizes import A4
-        from reportlab.lib.units import mm
-        from reportlab.lib import colors
-        from reportlab.lib.styles import getSampleStyleSheet
-        from reportlab.platypus import (SimpleDocTemplate, Table, TableStyle,
-                                        Paragraph, Spacer)
         try:
             d = date.fromisoformat(request.args.get('date', ''))
         except ValueError:
@@ -2539,53 +2547,10 @@ def create_app():
         if not data:
             flash(f'No sessions on {d.strftime("%d %b %Y")} — nothing to report.', 'warning')
             return redirect(url_for('history'))
-
-        club = Setting.get('club_name', 'Club Training')
-        styles = getSampleStyleSheet()
-        dark = colors.HexColor('#1a3a5c')
-        elements = [Paragraph(club, styles['Title']),
-                    Paragraph(f'Day report — {data["title"]}', styles['Heading2']),
-                    Spacer(1, 6 * mm)]
-        for s in data['sessions']:
-            elements.append(Paragraph(
-                f'{s["name"]} ({s["time"]})'
-                + (' — still open' if s['status'] == 'open' else ''),
-                styles['Heading3']))
-            rows = [['Players checked in', str(s['players'])]]
-            rows += [[pt, str(cnt)] for pt, cnt in s['breakdown']]
-            rows.append([f'Cash ${s["cash"]:.0f} · Card ${s["card"]:.0f}',
-                         f'${s["cash"] + s["card"]:.0f}'])
-            t = Table(rows, colWidths=[110 * mm, 40 * mm])
-            t.setStyle(TableStyle([
-                ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#eef2f6')),
-                ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#eef2f6')),
-                ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold'),
-                ('ALIGN', (1, 0), (1, -1), 'RIGHT'),
-            ]))
-            elements.append(t)
-            info = [('Coaches', ', '.join(s['coaches']) or '—')]
-            if s['new_players']:
-                info.append(('New players', ', '.join(s['new_players'])))
-            if s['injured']:
-                info.append(('Left injured', '; '.join(s['injured'])))
-            if s['player_notes']:
-                info.append(('Player notes', '; '.join(s['player_notes'])))
-            if s['notes']:
-                info.append(('Session notes', s['notes']))
-            for label, text in info:
-                elements.append(Paragraph(f'<b>{label}:</b> {text}', styles['Normal']))
-            elements.append(Spacer(1, 6 * mm))
-        if len(data['sessions']) > 1:
-            elements.append(Paragraph(
-                f'<b>Day total:</b> {data["total_players"]} check-ins · '
-                f'Cash ${data["total_cash"]:.0f} · Card ${data["total_card"]:.0f}',
-                styles['Normal']))
-        buf = io.BytesIO()
-        SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm,
-                          bottomMargin=18 * mm).build(elements)
-        buf.seek(0)
-        return send_file(buf, mimetype='application/pdf', as_attachment=True,
+        buf = io.BytesIO(_day_report_pdf(data))
+        # ?open=1 shows it in the browser tab instead of downloading
+        return send_file(buf, mimetype='application/pdf',
+                         as_attachment=not request.args.get('open'),
                          download_name=f'day_report_{d.isoformat()}.pdf')
 
     @app.route('/reports/committee')
@@ -2635,6 +2600,125 @@ def create_app():
             buf.getvalue(), mimetype='text/csv',
             headers={'Content-Disposition':
                      f'attachment; filename=committee_report_{start.isoformat()}_{end.isoformat()}.csv'})
+
+    @app.route('/reports/committee.pdf')
+    def reports_committee_pdf():
+        """The club report over time as a PDF — the committee figures plus
+        payments, month by month and injuries."""
+        import io
+        from flask import send_file
+        start, end, err = _committee_range()
+        if err:
+            flash(err, 'danger')
+            return redirect(url_for('reports'))
+        session_id = request.args.get('session_id', type=int)
+        data = _committee_report_data(start, end, session_id)
+        buf = io.BytesIO(_club_report_pdf(data))
+        return send_file(
+            buf, mimetype='application/pdf',
+            as_attachment=not request.args.get('open'),
+            download_name=f'club_report_{start.isoformat()}_to_{end.isoformat()}.pdf')
+
+    def _resolve_report_recipients():
+        """Who a report email goes to: the treasurer or the distribution
+        list (both under Settings → Email, the same two settings as the
+        Game Scheduler app), or addresses typed into the form.
+        Returns (addresses, error)."""
+        send_to = request.form.get('send_to', 'other')
+        if send_to == 'treasurer':
+            addrs = [a for a in re.split(
+                r'[,;\s]+', Setting.get('treasurer_emails', '')) if a]
+            if not addrs:
+                return [], ('No treasurer email address has been set yet — '
+                            'add one under Settings → Email.')
+            return addrs, None
+        if send_to == 'list':
+            addrs = [a for a in re.split(
+                r'[,;\s]+', Setting.get('report_recipients', '')) if a]
+            if not addrs:
+                return [], ('The "Send summaries and reports to" list is '
+                            'empty — add addresses under Settings → Email.')
+            return addrs, None
+        addrs = [a for a in re.split(
+            r'[,;\s]+', request.form.get('recipients', '')) if a]
+        bad = [a for a in addrs
+               if '@' not in a or '.' not in a.rsplit('@', 1)[-1]]
+        if not addrs or bad:
+            return [], (('These don\'t look like email addresses: '
+                         + ', '.join(bad)) if bad
+                        else 'Enter at least one email address.')
+        return addrs, None
+
+    @app.route('/reports/committee/email', methods=['POST'])
+    def reports_committee_email():
+        """Email the club report over time, with the PDF attached, to the
+        treasurer, the distribution list, or typed addresses."""
+        if not _email_configured():
+            flash('Set up an email provider first (Setup → Club Settings → Email).', 'warning')
+            return redirect(url_for('reports'))
+        try:
+            start = date.fromisoformat(request.form.get('start', ''))
+            end = date.fromisoformat(request.form.get('end', ''))
+        except ValueError:
+            flash('Pick valid From and To dates.', 'danger')
+            return redirect(url_for('reports'))
+        if start > end:
+            flash('The From date must be before the To date.', 'danger')
+            return redirect(url_for('reports'))
+        session_id = request.form.get('session_id', type=int)
+        data = _committee_report_data(start, end, session_id)
+        if not data['sessions_run'] and not data['total_checkins']:
+            flash('There are no sessions with check-ins in that period.', 'warning')
+            return redirect(url_for('reports'))
+        recipients, err = _resolve_report_recipients()
+        if err:
+            flash(err, 'danger')
+            return redirect(url_for('reports'))
+
+        club = Setting.get('club_name', 'Club Training')
+        rng = f'{start.strftime("%d %b %Y")} – {end.strftime("%d %b %Y")}'
+        avg = (round(data['total_checkins'] / data['sessions_run'], 1)
+               if data['sessions_run'] else 0)
+        rows = [('Sessions run', data['sessions_run']),
+                ('Check-ins', data['total_checkins']),
+                ('Different players', data['unique_players']),
+                ('Average per session', avg),
+                ('New players', data['new_players']),
+                ('New players who came back',
+                 f'{data["retention_rate"]}%'
+                 if data['retention_rate'] is not None else '—'),
+                ('Cash', f'${data["total_cash"]:.0f}'),
+                ('Card', f'${data["total_card"]:.0f}')]
+        if data['vouchers_used']:
+            rows.append((f'{_voucher_label_plural()} used',
+                         data['vouchers_used']))
+        text = '\n'.join([f'{club} — Club report, {rng}', '']
+                         + [f'{k}: {v}' for k, v in rows]
+                         + ['', 'The full report is attached as a PDF.'])
+        cell = 'padding:4px 14px 4px 0;'
+        html = (f'<div style="font-family:Segoe UI,Arial,sans-serif;color:#1f2937">'
+                f'<h2 style="margin:0 0 4px">{club}</h2>'
+                f'<p style="margin:0 0 14px;color:#4b5563">Club report — {rng}</p>'
+                '<table style="border-collapse:collapse;margin:0 0 14px">'
+                + ''.join(f'<tr><td style="{cell}color:#4b5563">{k}</td>'
+                          f'<td style="{cell}font-weight:600;text-align:right">{v}</td></tr>'
+                          for k, v in rows)
+                + '</table><p style="margin:0">The full report is attached as a PDF.</p></div>')
+        pdf_name = f'club_report_{start.isoformat()}_to_{end.isoformat()}.pdf'
+        try:
+            sent, failures = _send_bulk_email(
+                f'{club} — Club report, {rng}', text, recipients, html=html,
+                attachments=[(pdf_name, _club_report_pdf(data), 'application/pdf')])
+        except (smtplib.SMTPException, OSError) as e:
+            flash(f'Report could not be sent: {e}', 'danger')
+            return redirect(url_for('reports'))
+        if failures:
+            flash(f'Sent {sent} of {len(recipients)} — failed: {failures[0]}', 'warning')
+        else:
+            flash(f'Club report {rng} sent to {len(recipients)} '
+                  f'address{"es" if len(recipients) != 1 else ""} '
+                  'with the PDF attached.', 'success')
+        return redirect(url_for('reports'))
 
     @app.route('/reports/export')
     def reports_export():
@@ -2740,6 +2824,8 @@ def create_app():
                 mailgun_key_set=bool(Setting.get('mailgun_api_key', '')),
                 gmail_username=Setting.get('gmail_username', ''),
                 gmail_password_set=bool(Setting.get('gmail_app_password', '')),
+                treasurer_emails=Setting.get('treasurer_emails', ''),
+                report_recipients=Setting.get('report_recipients', ''),
                 configured_providers=_configured_providers())
         elif section == 'security':
             running_port = request.host.rsplit(':', 1)[1] if ':' in request.host else '80'
@@ -2856,6 +2942,11 @@ def create_app():
             new_gpwd = request.form.get('gmail_app_password', '').strip()
             if new_gpwd:
                 Setting.set('gmail_app_password', new_gpwd)
+            # Report recipients — same two settings as the Game Scheduler app
+            Setting.set('treasurer_emails',
+                        request.form.get('treasurer_emails', '').strip())
+            Setting.set('report_recipients',
+                        request.form.get('report_recipients', '').strip())
         elif section == 'security':
             enable = bool(request.form.get('network_access'))
             new_pin = request.form.get('network_pin', '').strip()
@@ -3929,6 +4020,7 @@ def _report_session_data(sd):
     """Everything the report shows about one session occurrence."""
     counts, cash, card = OrderedDict(), 0.0, 0.0
     new_players, injured, player_notes = [], [], []
+    player_rows, vouchers = [], []
     for a in sorted(sd.attendance, key=lambda a: a.player.name.lower()):
         counts[a.payment_type] = counts.get(a.payment_type, 0) + 1
         if a.payment_type == 'Cash':
@@ -3942,6 +4034,18 @@ def _report_session_data(sd):
                            + (f' — {a.notes}' if a.notes else ''))
         elif a.notes:
             player_notes.append(f'{a.player.name} — {a.notes}')
+        if a.payment_type == 'Sports Voucher':
+            vouchers.append((a.player.name,
+                             a.voucher.label if a.voucher else '—'))
+        flags = ' · '.join(x for x in (
+            'NEW' if a.new_member else '',
+            'left injured' if a.left_injured else '',
+            a.notes or '') if x)
+        player_rows.append((
+            a.player.name,
+            _voucher_label() if a.payment_type == 'Sports Voucher' else a.payment_type,
+            f'${float(a.amount or 0):.0f}' if a.payment_type in ('Cash', 'Card') else '',
+            flags))
     breakdown = [(pt, counts[pt]) for pt in PAYMENT_TYPES if pt in counts]
     return {
         'name': sd.template.name,
@@ -3953,6 +4057,8 @@ def _report_session_data(sd):
         'new_players': new_players,
         'injured': injured,
         'player_notes': player_notes,
+        'player_rows': player_rows,
+        'vouchers': vouchers,
         # CoachAttendance is how coaches are marked present (the register's
         # tickboxes) — sd.coaches is a separate legacy relation.
         'coaches': sorted(ca.coach.name for ca in sd.coach_attendance),
@@ -3967,6 +4073,18 @@ def _report_day_data(d):
     if not sds:
         return None
     sessions = [_report_session_data(sd) for sd in sds]
+    # Vouchers registered (added to the system) on this day — created_at is
+    # stored in UTC, so the local calendar day maps to a UTC window.
+    start_utc = (datetime.combine(d, time_t.min).astimezone()
+                 .astimezone(timezone.utc).replace(tzinfo=None))
+    end_utc = (datetime.combine(d + timedelta(days=1), time_t.min).astimezone()
+               .astimezone(timezone.utc).replace(tzinfo=None))
+    new_vouchers = [
+        (v.player.name, v.label, f'${float(v.amount or 0):.0f}', v.added_by or '—')
+        for v in (Voucher.query
+                  .filter(Voucher.created_at >= start_utc,
+                          Voucher.created_at < end_utc)
+                  .order_by(Voucher.created_at).all())]
     return {
         'scope': 'day',
         'title': d.strftime('%A %d %B %Y'),
@@ -3974,6 +4092,7 @@ def _report_day_data(d):
         'total_players': sum(s['players'] for s in sessions),
         'total_cash': sum(s['cash'] for s in sessions),
         'total_card': sum(s['card'] for s in sessions),
+        'new_vouchers': new_vouchers,
     }
 
 
@@ -4027,36 +4146,42 @@ def _committee_report_data(start, end, session_id=None):
     """Committee numbers for an explicit date range, broken down PER SESSION
     (per-session stats differ wildly), optionally filtered to one session.
 
-    'New player' = their first-ever club check-in — at any session — falls
-    inside the range (not the manual NEW tick, which staff can forget); a
-    new player belongs to the session their first visit was at. Retention
-    counts each new player's TOTAL check-ins anywhere from their first day
-    to today — not just inside the range — so a January starter still
+    'New player' = the New player box was ticked at a check-in inside the
+    range — the same rule as the day report and the Game Scheduler app;
+    someone who has played for years but was only just added to the app is
+    not new. A new player belongs to the session where they were first
+    ticked. Retention counts each new player's check-ins anywhere from that
+    day to today — not just inside the range — so a January starter still
     playing in June counts as kept."""
     rows = (db.session.query(Attendance.player_id, SessionDate.date,
-                             SessionDate.session_id)
+                             SessionDate.session_id, Attendance.new_member)
             .join(SessionDate, Attendance.session_date_id == SessionDate.id)
             .order_by(SessionDate.date).all())
-    first_ever, totals_ever = {}, {}          # club-wide, never filtered
+    totals_ever = {}                          # club-wide, never filtered
     in_range, per_tpl_player = {}, {}         # filtered by session_id if set
-    for pid, d, tid in rows:
-        first_ever.setdefault(pid, (d, tid))
+    ticked = {}        # pid -> (date, session) of their first NEW tick in range
+    for pid, d, tid, new_m in rows:
         totals_ever[pid] = totals_ever.get(pid, 0) + 1
         if start <= d <= end and (session_id is None or tid == session_id):
             in_range[pid] = in_range.get(pid, 0) + 1
             per_tpl_player.setdefault(pid, {})
             per_tpl_player[pid][tid] = per_tpl_player[pid].get(tid, 0) + 1
-    new_pids = {pid for pid, (f, ftid) in first_ever.items()
-                if start <= f <= end
-                and (session_id is None or ftid == session_id)}
+            if new_m:
+                ticked.setdefault(pid, (d, tid))
+    new_pids = set(ticked)
+    # Visits counted from the day they were ticked new, that day included.
+    since_new = {pid: 0 for pid in new_pids}
+    for pid, d, tid, _new_m in rows:
+        if pid in since_new and d >= ticked[pid][0]:
+            since_new[pid] += 1
 
     buckets = [('Came once, never returned', lambda n: n == 1),
                ('Returned 1–2 more times (2–3 total)', lambda n: 2 <= n <= 3),
                ('Became semi-regular (4–9 total)', lambda n: 4 <= n <= 9),
                ('Became a regular (10+ total)', lambda n: n >= 10)]
-    retention = [(label, sum(1 for pid in new_pids if test(totals_ever[pid])))
+    retention = [(label, sum(1 for pid in new_pids if test(since_new[pid])))
                  for label, test in buckets]
-    returned = sum(1 for pid in new_pids if totals_ever[pid] >= 2)
+    returned = sum(1 for pid in new_pids if since_new[pid] >= 2)
 
     names = {p.id: p.name for p in Player.query.all()}
     players = sorted(
@@ -4085,8 +4210,8 @@ def _committee_report_data(start, end, session_id=None):
         occ = occurrences.get(tpl.id, 0)
         checkins = sum(p['per_template'].get(tpl.id, 0) for p in players)
         uniques = sum(1 for p in players if p['per_template'].get(tpl.id, 0))
-        tpl_new = {pid for pid in new_pids if first_ever[pid][1] == tpl.id}
-        tpl_ret = sum(1 for pid in tpl_new if totals_ever[pid] >= 2)
+        tpl_new = {pid for pid in new_pids if ticked[pid][1] == tpl.id}
+        tpl_ret = sum(1 for pid in tpl_new if since_new[pid] >= 2)
         if not occ and not checkins:
             continue
         tpl_rows.append({
@@ -4097,6 +4222,48 @@ def _committee_report_data(start, end, session_id=None):
             'new': len(tpl_new), 'returned': tpl_ret,
             'retention_rate': round(100 * tpl_ret / len(tpl_new)) if tpl_new else None,
         })
+
+    # Money, injuries and month-by-month rows over the same range — what the
+    # treasurer and committee see in the club-report PDF and email.
+    att_q = (db.session.query(Attendance, SessionDate)
+             .join(SessionDate, Attendance.session_date_id == SessionDate.id)
+             .filter(SessionDate.date >= start, SessionDate.date <= end)
+             .order_by(SessionDate.date))
+    if session_id is not None:
+        att_q = att_q.filter(SessionDate.session_id == session_id)
+    type_counts = OrderedDict()
+    cash = card = 0.0
+    injuries, monthly = [], OrderedDict()
+    for a, sd in att_q.all():
+        type_counts[a.payment_type] = type_counts.get(a.payment_type, 0) + 1
+        if a.payment_type == 'Cash':
+            cash += float(a.amount or 0)
+        elif a.payment_type == 'Card':
+            card += float(a.amount or 0)
+        if a.left_injured:
+            injuries.append((sd.date, sd.template.name,
+                             names.get(a.player_id, '?'), a.notes or ''))
+        key = (sd.date.year, sd.date.month)
+        if key not in monthly:
+            monthly[key] = {'label': sd.date.strftime('%b %Y'), 'sd_ids': set(),
+                            'checkins': 0, 'cash': 0.0, 'card': 0.0, 'new': 0}
+        m = monthly[key]
+        m['sd_ids'].add(sd.id)
+        m['checkins'] += 1
+        if a.payment_type == 'Cash':
+            m['cash'] += float(a.amount or 0)
+        elif a.payment_type == 'Card':
+            m['card'] += float(a.amount or 0)
+    for pid in new_pids:
+        key = (ticked[pid][0].year, ticked[pid][0].month)
+        if key in monthly:
+            monthly[key]['new'] += 1
+    monthly_rows = []
+    for key in sorted(monthly):
+        m = monthly[key]
+        monthly_rows.append({**m, 'sessions': len(m.pop('sd_ids'))})
+    type_counts = [(pt, type_counts[pt]) for pt in PAYMENT_TYPES
+                   if pt in type_counts]
 
     return {
         'start': start, 'end': end,
@@ -4110,6 +4277,12 @@ def _committee_report_data(start, end, session_id=None):
         'retention': retention,
         'players': players,
         'per_session': tpl_rows,
+        'type_counts': type_counts,
+        'total_cash': cash, 'total_card': card,
+        'vouchers_used': sum(cnt for pt, cnt in type_counts
+                             if pt == 'Sports Voucher'),
+        'injuries': injuries,
+        'monthly': monthly_rows,
     }
 
 
@@ -4124,6 +4297,9 @@ def _report_text(data, club):
             for pt, cnt in s['breakdown']:
                 lines.append(f'  {lab(pt)}: {cnt}')
             lines.append(f'  Cash ${s["cash"]:.0f} · Card ${s["card"]:.0f}')
+            if s['vouchers']:
+                lines.append(f'  {_voucher_label_plural()} used: '
+                             + '; '.join(f'{n} ({v})' for n, v in s['vouchers']))
             if s['coaches']:
                 lines.append('  Coaches: ' + ', '.join(s['coaches']))
             if s['new_players']:
@@ -4135,6 +4311,10 @@ def _report_text(data, club):
             if s['notes']:
                 lines.append('  Notes: ' + s['notes'])
             lines.append('')
+        if data['new_vouchers']:
+            lines.append(f'New {_voucher_label_plural()} registered: '
+                         + '; '.join(f'{n} ({v}, {amt}, by {who})'
+                                     for n, v, amt, who in data['new_vouchers']))
         lines.append(f'Day total: {data["total_players"]} check-in(s), '
                      f'Cash ${data["total_cash"]:.0f}, Card ${data["total_card"]:.0f}')
     else:
@@ -4151,6 +4331,198 @@ def _report_text(data, club):
             lines.append('Left injured: ' + ', '.join(
                 f'{n} ({d.strftime("%d %b")})' for d, n in data['injured']))
     return '\n'.join(lines)
+
+
+def _pdf_table(rows, widths_mm, bold_last=False, right_cols=()):
+    """One grey-grid table in the house report style."""
+    from reportlab.lib.units import mm
+    from reportlab.lib import colors
+    from reportlab.platypus import Table, TableStyle
+    style = [('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#eef2f6')),
+             ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+             ('FONTSIZE', (0, 1), (-1, -1), 8),
+             ('VALIGN', (0, 0), (-1, -1), 'TOP')]
+    if bold_last:
+        style += [('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#eef2f6')),
+                  ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold')]
+    for c in right_cols:
+        style.append(('ALIGN', (c, 0), (c, -1), 'RIGHT'))
+    t = Table(rows, colWidths=[w * mm for w in widths_mm], repeatRows=1)
+    t.setStyle(TableStyle(style))
+    return t
+
+
+def _day_report_pdf(data):
+    """The end-of-day report laid out as PDF bytes — downloaded from
+    History / Reports and attached to the emailed day report."""
+    import io
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    club = Setting.get('club_name', 'Club Training')
+    styles = getSampleStyleSheet()
+    elements = [Paragraph(club, styles['Title']),
+                Paragraph(f'Day report — {data["title"]}', styles['Heading2']),
+                Spacer(1, 6 * mm)]
+    for s in data['sessions']:
+        elements.append(Paragraph(
+            f'{s["name"]} ({s["time"]})'
+            + (' — still open' if s['status'] == 'open' else ''),
+            styles['Heading3']))
+        rows = [['Players checked in', str(s['players'])]]
+        rows += [[pt, str(cnt)] for pt, cnt in s['breakdown']]
+        rows.append([f'Cash ${s["cash"]:.0f} · Card ${s["card"]:.0f}',
+                     f'${s["cash"] + s["card"]:.0f}'])
+        elements.append(_pdf_table(rows, (110, 40), bold_last=True,
+                                   right_cols=(1,)))
+        if s['vouchers']:
+            elements.append(Spacer(1, 2 * mm))
+            elements.append(_pdf_table(
+                [[f'{_voucher_label()} used by', 'Voucher']]
+                + [[name, num] for name, num in s['vouchers']], (110, 40)))
+        info = [('Coaches', ', '.join(s['coaches']) or '—')]
+        if s['new_players']:
+            info.append(('New players', ', '.join(s['new_players'])))
+        if s['injured']:
+            info.append(('Left injured', '; '.join(s['injured'])))
+        if s['player_notes']:
+            info.append(('Player notes', '; '.join(s['player_notes'])))
+        if s['notes']:
+            info.append(('Session notes', s['notes']))
+        for label, text in info:
+            elements.append(Paragraph(f'<b>{label}:</b> {text}', styles['Normal']))
+        if s['player_rows']:
+            elements.append(Spacer(1, 2 * mm))
+            small = styles['BodyText'].clone('small')
+            small.fontSize, small.leading = 8, 10
+            elements.append(_pdf_table(
+                [['Player', 'Payment', 'Amount', 'Notes']]
+                + [[n, p, amt, Paragraph(fl, small)]
+                   for n, p, amt, fl in s['player_rows']],
+                (45, 32, 18, 55), right_cols=(2,)))
+        elements.append(Spacer(1, 6 * mm))
+    if data['new_vouchers']:
+        elements.append(Paragraph(
+            f'New {_voucher_label_plural()} registered today',
+            styles['Heading3']))
+        elements.append(_pdf_table(
+            [['Player', 'Voucher', 'Value', 'Added by']]
+            + [list(row) for row in data['new_vouchers']],
+            (55, 40, 20, 35), right_cols=(2,)))
+        elements.append(Spacer(1, 4 * mm))
+    if len(data['sessions']) > 1:
+        elements.append(Paragraph(
+            f'<b>Day total:</b> {data["total_players"]} check-ins · '
+            f'Cash ${data["total_cash"]:.0f} · Card ${data["total_card"]:.0f}',
+            styles['Normal']))
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm,
+                      bottomMargin=18 * mm).build(elements)
+    return buf.getvalue()
+
+
+def _club_report_pdf(data):
+    """The club report over time as PDF bytes — the same figures as the
+    committee page plus money, month by month and injuries, mirroring the
+    Game Scheduler app's club report."""
+    import io
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    club = Setting.get('club_name', 'Club Training')
+    styles = getSampleStyleSheet()
+    lab = lambda pt: _voucher_label() if pt == 'Sports Voucher' else pt
+    rng = (f'{data["start"].strftime("%d %B %Y")} — '
+           f'{data["end"].strftime("%d %B %Y")}')
+    sub = f'Club report — {rng}'
+    if data['session_id'] is not None:
+        tpl = db.session.get(SessionTemplate, data['session_id'])
+        if tpl:
+            sub += f' — {tpl.name}'
+    elements = [Paragraph(club, styles['Title']),
+                Paragraph(sub, styles['Heading2']),
+                Spacer(1, 4 * mm)]
+    avg = (round(data['total_checkins'] / data['sessions_run'], 1)
+           if data['sessions_run'] else 0)
+    head = [['Sessions run', str(data['sessions_run'])],
+            ['Check-ins', str(data['total_checkins'])],
+            ['Different players', str(data['unique_players'])],
+            ['Average per session', str(avg)],
+            ['New players', str(data['new_players'])],
+            ['New players who came back', str(data['returned'])
+             + (f' ({data["retention_rate"]}%)'
+                if data['retention_rate'] is not None else '')]]
+    elements.append(_pdf_table(head, (110, 40), right_cols=(1,)))
+    if data['type_counts']:
+        elements.append(Spacer(1, 4 * mm))
+        elements.append(Paragraph('Payments', styles['Heading3']))
+        pay = [['Paid by', 'Players']] + [[lab(pt), str(cnt)]
+                                          for pt, cnt in data['type_counts']]
+        pay.append([f'Cash ${data["total_cash"]:.0f} · '
+                    f'Card ${data["total_card"]:.0f}',
+                    f'${data["total_cash"] + data["total_card"]:.0f}'])
+        elements.append(_pdf_table(pay, (110, 40), bold_last=True,
+                                   right_cols=(1,)))
+    if data['new_players']:
+        elements.append(Spacer(1, 4 * mm))
+        elements.append(Paragraph(
+            f'Retention of the {data["new_players"]} new '
+            f'player{"s" if data["new_players"] != 1 else ""}',
+            styles['Heading3']))
+        elements.append(_pdf_table(
+            [['', 'Players']] + [[label, str(cnt)]
+                                 for label, cnt in data['retention']],
+            (110, 40), right_cols=(1,)))
+    if data['per_session']:
+        elements.append(Spacer(1, 4 * mm))
+        elements.append(Paragraph('Per session', styles['Heading3']))
+        elements.append(_pdf_table(
+            [['Session', 'Runs', 'Check-ins', 'Avg', 'Players', 'New',
+              'Came back', 'Retention']]
+            + [[t['name'], str(t['occurrences']), str(t['checkins']),
+                str(t['avg']), str(t['uniques']), str(t['new']),
+                str(t['returned']),
+                f'{t["retention_rate"]}%' if t['retention_rate'] is not None
+                else '—'] for t in data['per_session']],
+            (40, 14, 20, 14, 18, 14, 20, 20),
+            right_cols=(1, 2, 3, 4, 5, 6, 7)))
+    if len(data['monthly']) > 1:
+        elements.append(Spacer(1, 4 * mm))
+        elements.append(Paragraph('Month by month', styles['Heading3']))
+        elements.append(_pdf_table(
+            [['Month', 'Sessions', 'Check-ins', 'New', 'Cash', 'Card']]
+            + [[m['label'], str(m['sessions']), str(m['checkins']),
+                str(m['new'] or ''), f'${m["cash"]:.0f}', f'${m["card"]:.0f}']
+               for m in data['monthly']],
+            (40, 20, 24, 18, 24, 24), right_cols=(1, 2, 3, 4, 5)))
+    if data['injuries']:
+        elements.append(Spacer(1, 4 * mm))
+        elements.append(Paragraph('Left injured', styles['Heading3']))
+        small = styles['BodyText'].clone('small_inj')
+        small.fontSize, small.leading = 8, 10
+        elements.append(_pdf_table(
+            [['Date', 'Session', 'Player', 'Note']]
+            + [[d.strftime('%d %b %Y'), sess, name, Paragraph(note, small)]
+               for d, sess, name, note in data['injuries']],
+            (24, 38, 38, 50)))
+    if data['players']:
+        elements.append(Spacer(1, 4 * mm))
+        elements.append(Paragraph(
+            f'Times played ({len(data["players"])} '
+            f'player{"s" if len(data["players"]) != 1 else ""})',
+            styles['Heading3']))
+        elements.append(_pdf_table(
+            [['Player', 'This period', 'Ever', 'New']]
+            + [[p['name'], str(p['plays']), str(p['total_ever']),
+                'NEW' if p['new'] else ''] for p in data['players']],
+            (70, 28, 28, 24), right_cols=(1, 2)))
+    buf = io.BytesIO()
+    SimpleDocTemplate(buf, pagesize=A4, topMargin=18 * mm,
+                      bottomMargin=18 * mm).build(elements)
+    return buf.getvalue()
 
 
 def _voucher_label():

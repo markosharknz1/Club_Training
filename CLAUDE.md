@@ -951,6 +951,32 @@ own machine and demo to other club members (e.g. "Carol").
     blank, editing untouched). Live in-browser dblclick check was SKIPPED (user remote,
     browser-pane approval unavailable; released on headless suites + user go-ahead).
 
+53. **v1.18.1 — reporting parity batch (mirrors the Session Organiser Reports page).**
+    (a) Settings → Email gains `treasurer_emails` + `report_recipients` Settings keys
+    (templates/settings/email.html). (b) Day report: `_report_day_data` returns
+    `new_vouchers` — vouchers whose `created_at` (stored UTC) falls in the local day's UTC
+    window — shown as a "New <voucher plural> registered today" table in the day PDF, the
+    HTML email (report_email.html) and `_report_text`. (c) PDFs are module-level builders:
+    `_day_report_pdf(data)` / `_club_report_pdf(data)` + shared `_pdf_table` helper;
+    `?open=1` on /reports/day.pdf and the new /reports/committee.pdf serves inline
+    (as_attachment otherwise). (d) templates/reports.html reworked into "A day's report"
+    and "Club report over time" cards: date presets (this/last month, last 3, this/last
+    year, last 12, all — client-side JS), Open/Download PDF, CSV, and email buttons.
+    (e) Email: `_resolve_report_recipients()` closure (send_to treasurer/list/other, GS
+    error wording); POST /history/email-report attaches the day PDF and honours a safe
+    `next` redirect; new POST /reports/committee/email sends a short HTML summary with the
+    club PDF attached. Routes call `_send_bulk_email` by module-level name (monkeypatchable).
+    (f) `_committee_report_data` REWRITTEN: "new player" = the Attendance.new_member TICK
+    inside the range (user: "just follow the new player tickbox"); `ticked` maps pid →
+    (date, session) of first tick; retention/`returned` count check-ins anywhere from the
+    tick date to today (`since_new`); monthly rows gain cash/card/new; also returns
+    type_counts, total_cash/card, vouchers_used (count only — user declined per-voucher
+    dates in the period report), injuries. (g) templates/reports_committee.html now shows
+    everything the PDF shows + a Chart.js month-by-month chart (check-ins + new players)
+    and corrected footnotes. Suite: scratchpad test_reports_treasurer.py — 35 checks, all
+    passing (mailer monkeypatched; scratch DB). Live click-through of the Reports-page JS
+    still unverified in a real browser (user remote).
+
 ## Known open items (not yet built — need user input before building)
 
 - **"Enter date" for voucher usage** — the user flagged wanting some way to manually

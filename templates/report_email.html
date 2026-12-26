@@ -34,6 +34,8 @@
       </table>
       <div style="font-size:13px;color:#374151;line-height:1.7">
         <b>Coaches:</b> {{ s.coaches | join(', ') if s.coaches else '—' }}<br>
+        {% if s.vouchers %}<b>{{ voucher_label_plural }} used:</b>
+          {% for name, num in s.vouchers %}{{ name }} ({{ num }}){{ '; ' if not loop.last }}{% endfor %}<br>{% endif %}
         {% if s.new_players %}<b>New players:</b> {{ s.new_players | join(', ') }}<br>{% endif %}
         {% if s.injured %}<b style="color:#b91c1c">Left injured:</b> {{ s.injured | join('; ') }}<br>{% endif %}
         {% if s.player_notes %}<b>Player notes:</b> {{ s.player_notes | join('; ') }}<br>{% endif %}
@@ -41,6 +43,25 @@
       </div>
     </div>
     {% endfor %}
+    {% if new_vouchers %}
+    <div style="font-size:14px;font-weight:700;margin-bottom:4px">New {{ voucher_label_plural }} registered today</div>
+    <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;margin-bottom:16px;width:100%">
+      <tr style="background:#eef2f6;font-weight:600">
+        <td style="padding:5px 10px;border:1px solid #d9dee5">Player</td>
+        <td style="padding:5px 10px;border:1px solid #d9dee5">Voucher</td>
+        <td style="padding:5px 10px;border:1px solid #d9dee5;text-align:right">Value</td>
+        <td style="padding:5px 10px;border:1px solid #d9dee5">Added by</td>
+      </tr>
+      {% for name, num, amount, who in new_vouchers %}
+      <tr>
+        <td style="padding:4px 10px;border:1px solid #d9dee5">{{ name }}</td>
+        <td style="padding:4px 10px;border:1px solid #d9dee5">{{ num }}</td>
+        <td style="padding:4px 10px;border:1px solid #d9dee5;text-align:right">{{ amount }}</td>
+        <td style="padding:4px 10px;border:1px solid #d9dee5">{{ who }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+    {% endif %}
     {% if sessions | length > 1 %}
     <div style="border-top:2px solid #1a3a5c;padding-top:10px;font-size:14px;font-weight:700">
       Day total: {{ total_players }} check-ins · Cash {{ money(total_cash) }} · Card {{ money(total_card) }}

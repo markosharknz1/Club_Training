@@ -8,24 +8,68 @@
      class="btn btn-outline-secondary btn-sm">↓ Download Excel</a>
 </div>
 
-{# Committee report over an explicit date range #}
-<div class="card shadow-sm border-0 mb-4" style="max-width:720px">
-  <div class="card-header fw-semibold">Committee report</div>
+{# A day's report — PDF + email, matching the Game Scheduler Reports page #}
+<div class="card shadow-sm border-0 mb-4" style="max-width:860px">
+  <div class="card-header fw-semibold">A day's report</div>
   <div class="card-body py-3">
-    <form method="get" action="/reports/committee" class="row g-2 align-items-end">
+    <div class="row g-2 align-items-end">
+      <div class="col-auto">
+        <label class="form-label small fw-semibold mb-1">Day</label>
+        <input type="date" id="day-date" class="form-control form-control-sm"
+               value="{{ today.isoformat() }}">
+      </div>
+      <div class="col-auto">
+        <button type="button" class="btn btn-primary btn-sm" onclick="openDayPdf(true)">Open PDF</button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" onclick="openDayPdf(false)">Download PDF</button>
+      </div>
+    </div>
+    {% if email_ready %}
+    <form method="post" action="/history/email-report" id="day-email-form"
+          class="row g-2 align-items-end mt-1">
+      <input type="hidden" name="scope" value="day">
+      <input type="hidden" name="report_date" id="day-email-date">
+      <input type="hidden" name="next" value="/reports">
+      <input type="hidden" name="send_to" id="day-send-to" value="other">
+      <div class="col-12">
+        <label class="form-label small fw-semibold mb-1">Email it — the PDF rides along</label>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          {% if treasurer_emails %}
+          <button type="button" class="btn btn-outline-primary btn-sm"
+                  onclick="sendDay('treasurer')">To the treasurer</button>
+          {% endif %}
+          {% if report_recipients %}
+          <button type="button" class="btn btn-outline-primary btn-sm"
+                  onclick="sendDay('list')">To the list</button>
+          {% endif %}
+          <input type="text" name="recipients" class="form-control form-control-sm"
+                 style="max-width:280px" placeholder="or type addresses…">
+          <button type="button" class="btn btn-primary btn-sm" onclick="sendDay('other')">Send</button>
+        </div>
+      </div>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+{# Club report over time — the committee figures plus money, month by month
+   and injuries, as a page, PDF, CSV or email #}
+<div class="card shadow-sm border-0 mb-4" style="max-width:860px">
+  <div class="card-header fw-semibold">Club report over time</div>
+  <div class="card-body py-3">
+    <div class="row g-2 align-items-end">
       <div class="col-auto">
         <label class="form-label small fw-semibold mb-1">From</label>
-        <input type="date" name="start" class="form-control form-control-sm"
+        <input type="date" id="period-start" class="form-control form-control-sm"
                value="{{ today.replace(month=1, day=1).isoformat() }}">
       </div>
       <div class="col-auto">
         <label class="form-label small fw-semibold mb-1">To</label>
-        <input type="date" name="end" class="form-control form-control-sm"
+        <input type="date" id="period-end" class="form-control form-control-sm"
                value="{{ today.isoformat() }}">
       </div>
       <div class="col-auto">
         <label class="form-label small fw-semibold mb-1">Session</label>
-        <select name="session_id" class="form-select form-select-sm">
+        <select id="period-session" class="form-select form-select-sm">
           <option value="">All sessions</option>
           {% for s in all_sessions %}
           <option value="{{ s.id }}">{{ s.name }}</option>
@@ -33,11 +77,50 @@
         </select>
       </div>
       <div class="col-auto">
-        <button class="btn btn-primary btn-sm">View report</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="viewPeriod()">View report</button>
       </div>
-      <div class="form-text mt-1 mb-0">New players, retention and per-player play counts,
-        broken down per session — with a CSV download.</div>
+    </div>
+    <div class="d-flex flex-wrap gap-1 mt-2">
+      {% for key, label in [('this-month', 'This month'), ('last-month', 'Last month'),
+                            ('last-3', 'Last 3 months'), ('this-year', 'This year'),
+                            ('last-year', 'Last year'), ('last-12', 'Last 12 months'),
+                            ('all', 'Everything')] %}
+      <button type="button" class="btn btn-outline-secondary btn-sm py-0"
+              onclick='setPreset("{{ key }}")'>{{ label }}</button>
+      {% endfor %}
+    </div>
+    <div class="d-flex flex-wrap gap-2 mt-2">
+      <button type="button" class="btn btn-outline-secondary btn-sm" onclick="openPeriodPdf(true)">Open PDF</button>
+      <button type="button" class="btn btn-outline-secondary btn-sm" onclick="openPeriodPdf(false)">Download PDF</button>
+      <button type="button" class="btn btn-outline-secondary btn-sm" onclick="downloadPeriodCsv()">Download spreadsheet (CSV)</button>
+    </div>
+    {% if email_ready %}
+    <form method="post" action="/reports/committee/email" id="period-email-form"
+          class="row g-2 align-items-end mt-1">
+      <input type="hidden" name="start" id="period-email-start">
+      <input type="hidden" name="end" id="period-email-end">
+      <input type="hidden" name="session_id" id="period-email-session">
+      <input type="hidden" name="send_to" id="period-send-to" value="other">
+      <div class="col-12">
+        <label class="form-label small fw-semibold mb-1">Email it — the PDF rides along</label>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+          {% if treasurer_emails %}
+          <button type="button" class="btn btn-outline-primary btn-sm"
+                  onclick="sendPeriod('treasurer')">To the treasurer</button>
+          {% endif %}
+          {% if report_recipients %}
+          <button type="button" class="btn btn-outline-primary btn-sm"
+                  onclick="sendPeriod('list')">To the list</button>
+          {% endif %}
+          <input type="text" name="recipients" class="form-control form-control-sm"
+                 style="max-width:280px" placeholder="or type addresses…">
+          <button type="button" class="btn btn-primary btn-sm" onclick="sendPeriod('other')">Send</button>
+        </div>
+      </div>
     </form>
+    {% endif %}
+    <div class="form-text mt-2 mb-0">New players, retention, payments and per-player play
+      counts over any stretch — the treasurer and the list live under Settings → Email.</div>
   </div>
 </div>
 
@@ -174,6 +257,57 @@
 {% block scripts %}
 <script src="{{ url_for('static', filename='vendor/chartjs/chart.umd.min.js') }}"></script>
 <script>
+// ── A day's report / Club report over time ──────────────────────────
+function openDayPdf(inline) {
+  const url = '/reports/day.pdf?date=' + document.getElementById('day-date').value
+            + (inline ? '&open=1' : '');
+  inline ? window.open(url, '_blank') : (window.location = url);
+}
+function sendDay(mode) {
+  document.getElementById('day-send-to').value = mode;
+  document.getElementById('day-email-date').value = document.getElementById('day-date').value;
+  document.getElementById('day-email-form').submit();
+}
+
+function periodQuery() {
+  return 'start=' + document.getElementById('period-start').value
+       + '&end=' + document.getElementById('period-end').value
+       + '&session_id=' + document.getElementById('period-session').value;
+}
+function viewPeriod()        { window.location = '/reports/committee?' + periodQuery(); }
+function openPeriodPdf(inline) {
+  const url = '/reports/committee.pdf?' + periodQuery() + (inline ? '&open=1' : '');
+  inline ? window.open(url, '_blank') : (window.location = url);
+}
+function downloadPeriodCsv() { window.location = '/reports/committee.csv?' + periodQuery(); }
+function sendPeriod(mode) {
+  document.getElementById('period-send-to').value = mode;
+  document.getElementById('period-email-start').value = document.getElementById('period-start').value;
+  document.getElementById('period-email-end').value = document.getElementById('period-end').value;
+  document.getElementById('period-email-session').value = document.getElementById('period-session').value;
+  document.getElementById('period-email-form').submit();
+}
+
+function setPreset(key) {
+  const iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+                 + '-' + String(d.getDate()).padStart(2, '0');
+  const now = new Date();
+  const first = (y, m) => new Date(y, m, 1);
+  const last  = (y, m) => new Date(y, m + 1, 0);
+  let from, to = now;
+  if (key === 'this-month')      from = first(now.getFullYear(), now.getMonth());
+  else if (key === 'last-month') { from = first(now.getFullYear(), now.getMonth() - 1);
+                                   to   = last(now.getFullYear(), now.getMonth() - 1); }
+  else if (key === 'last-3')     from = first(now.getFullYear(), now.getMonth() - 2);
+  else if (key === 'this-year')  from = new Date(now.getFullYear(), 0, 1);
+  else if (key === 'last-year')  { from = new Date(now.getFullYear() - 1, 0, 1);
+                                   to   = new Date(now.getFullYear() - 1, 11, 31); }
+  else if (key === 'last-12')    { from = new Date(now); from.setFullYear(from.getFullYear() - 1); }
+  else                           from = new Date(2000, 0, 1);
+  document.getElementById('period-start').value = iso(from);
+  document.getElementById('period-end').value = iso(to);
+}
+
 const monthlyLabels = {{ monthly_labels | safe }};
 const monthlyTotals = {{ monthly_totals | safe }};
 

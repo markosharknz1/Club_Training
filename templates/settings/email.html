@@ -203,6 +203,22 @@
           </div>
         </div>
       </div>
+      <hr>
+      <div class="mb-3">
+        <label class="form-label fw-semibold">Treasurer</label>
+        <input type="text" name="treasurer_emails" class="form-control form-control-sm"
+               value="{{ treasurer_emails }}" placeholder="treasurer@club.org" autocomplete="off">
+        <div class="form-text">One-click "To the treasurer" on the report email form.
+          Comma-separated if more than one.</div>
+      </div>
+      <div class="mb-3">
+        <label class="form-label fw-semibold">Send summaries and reports to</label>
+        <input type="text" name="report_recipients" class="form-control form-control-sm"
+               value="{{ report_recipients }}" placeholder="president@club.org, secretary@club.org"
+               autocomplete="off">
+        <div class="form-text">The club-wide distribution list — prefilled when emailing a
+          report, and re-saved whenever a report is sent.</div>
+      </div>
       <button type="submit" class="btn btn-primary">Save</button>
     </form>
   </div>

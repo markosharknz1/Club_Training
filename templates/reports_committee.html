@@ -5,6 +5,8 @@
 <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-2">
   <h5 class="mb-0 fw-bold">Committee Report</h5>
   <div class="d-flex gap-2">
+    <a href="/reports/committee.pdf?start={{ start.isoformat() }}&end={{ end.isoformat() }}{% if session_id %}&session_id={{ session_id }}{% endif %}"
+       class="btn btn-outline-secondary btn-sm">↓ PDF</a>
     <a href="/reports/committee.csv?start={{ start.isoformat() }}&end={{ end.isoformat() }}{% if session_id %}&session_id={{ session_id }}{% endif %}"
        class="btn btn-outline-secondary btn-sm">↓ CSV (per player &amp; per session)</a>
     <a href="/reports" class="btn btn-outline-secondary btn-sm">← Reports</a>
@@ -53,6 +55,84 @@
   {% endfor %}
 </div>
 
+{# Check-ins over the range — the same figures as the Month by month table #}
+{% if monthly | length > 1 %}
+<div class="card shadow-sm border-0 mb-4">
+  <div class="card-header fw-semibold">Check-ins month by month</div>
+  <div class="card-body">
+    <canvas id="committeeChart" height="80"></canvas>
+  </div>
+</div>
+{% endif %}
+
+<div class="row g-3 mb-4">
+  {# Payments — what the treasurer sees in the PDF #}
+  <div class="col-md-5">
+    <div class="card shadow-sm border-0 h-100">
+      <div class="card-header fw-semibold">Payments</div>
+      <div class="card-body p-0">
+        {% if type_counts %}
+        <table class="table table-sm mb-0">
+          <thead class="table-light">
+            <tr><th>Paid by</th><th class="text-end">Players</th></tr>
+          </thead>
+          <tbody>
+            {% for pt, cnt in type_counts %}
+            <tr><td>{{ pt | pay_label }}</td><td class="text-end">{{ cnt }}</td></tr>
+            {% endfor %}
+          </tbody>
+          <tfoot class="table-light fw-bold">
+            <tr>
+              <td>Cash ${{ total_cash | round | int }} · Card ${{ total_card | round | int }}</td>
+              <td class="text-end">${{ (total_cash + total_card) | round | int }}</td>
+            </tr>
+          </tfoot>
+        </table>
+        {% else %}
+        <p class="text-muted small fst-italic p-3 mb-0">No check-ins in this period.</p>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  {# Month by month #}
+  <div class="col-md-7">
+    <div class="card shadow-sm border-0 h-100">
+      <div class="card-header fw-semibold">Month by month</div>
+      <div class="card-body p-0" style="max-height:340px;overflow-y:auto">
+        {% if monthly %}
+        <table class="table table-sm mb-0" style="font-size:.88rem">
+          <thead class="table-light" style="position:sticky;top:0">
+            <tr>
+              <th>Month</th>
+              <th class="text-end">Sessions</th>
+              <th class="text-end">Check-ins</th>
+              <th class="text-end">New</th>
+              <th class="text-end">Cash</th>
+              <th class="text-end">Card</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for m in monthly %}
+            <tr>
+              <td class="fw-semibold">{{ m.label }}</td>
+              <td class="text-end">{{ m.sessions }}</td>
+              <td class="text-end">{{ m.checkins }}</td>
+              <td class="text-end">{{ m.new or '' }}</td>
+              <td class="text-end">${{ m.cash | round | int }}</td>
+              <td class="text-end">${{ m.card | round | int }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <p class="text-muted small fst-italic p-3 mb-0">No check-ins in this period.</p>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
 {# Per-session breakdown — each night behaves like its own club #}
 {% if per_session %}
 <div class="card shadow-sm border-0 mb-4">
@@ -95,8 +175,9 @@
     </table>
   </div>
   <div class="card-footer bg-transparent text-muted" style="font-size:.75rem">
-    A new player belongs to the session their first-ever club visit was at;
-    "came back" counts their later visits to any session.
+    A new player is one ticked "New player" at check-in; they belong to the
+    session where they were first ticked, and "came back" counts their
+    visits to any session since.
   </div>
 </div>
 {% endif %}
@@ -134,8 +215,9 @@
         {% endif %}
       </div>
       <div class="card-footer bg-transparent text-muted" style="font-size:.75rem">
-        "New player" = first-ever check-in falls in this period. Their return visits are
-        counted up to today, not just inside the period.
+        "New player" = the New player box was ticked at a check-in in this
+        period. Their visits are counted from that day up to today, not just
+        inside the period.
       </div>
     </div>
   </div>
@@ -179,4 +261,63 @@
   </div>
 </div>
 
+{# Every injury in the period — who, which session, and what was noted #}
+{% if injuries %}
+<div class="card shadow-sm border-0 mb-4" style="max-width:860px">
+  <div class="card-header fw-semibold text-danger">Left injured</div>
+  <div class="card-body p-0">
+    <table class="table table-sm mb-0" style="font-size:.88rem">
+      <thead class="table-light">
+        <tr><th>Date</th><th>Session</th><th>Player</th><th>Note</th></tr>
+      </thead>
+      <tbody>
+        {% for d, sess, name, note in injuries %}
+        <tr>
+          <td>{{ d.strftime('%d %b %Y') }}</td>
+          <td>{{ sess }}</td>
+          <td class="fw-semibold">{{ name }}</td>
+          <td>{{ note }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% endblock %}
+
+{% block scripts %}
+{% if monthly | length > 1 %}
+<script src="{{ url_for('static', filename='vendor/chartjs/chart.umd.min.js') }}"></script>
+<script>
+Chart.defaults.font.family = 'system-ui, sans-serif';
+Chart.defaults.font.size   = 12;
+new Chart(document.getElementById('committeeChart'), {
+  type: 'line',
+  data: {
+    labels: {{ monthly | map(attribute='label') | list | tojson }},
+    datasets: [{
+      label: 'Check-ins',
+      data: {{ monthly | map(attribute='checkins') | list | tojson }},
+      borderColor: '#1F4E79',
+      backgroundColor: '#1F4E7933',
+      tension: 0.3,
+      fill: true,
+    }, {
+      label: 'New players',
+      data: {{ monthly | map(attribute='new') | list | tojson }},
+      borderColor: '#d97706',
+      backgroundColor: '#d9770633',
+      tension: 0.3,
+    }],
+  },
+  options: {
+    responsive: true,
+    plugins: { legend: { display: true, position: 'bottom' } },
+    scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+  }
+});
+</script>
+{% endif %}
 {% endblock %}
